@@ -1,0 +1,496 @@
+# omher
+
+omher is a desktop app for your Hermes bots, on macOS, Windows and Linux. Each Hermes profile is one bot. Each bot has one main
+chat, and the app shows what that bot is doing in its other sessions (Slack, Discord, Telegram, cron)
+read-only. Work happens in threads under a bot: right-click a bot for "New thread · <bot>", or let the bot open
+threads itself when a request splits into separate tasks. Each thread row shows its live state (running, needs you,
+done, failed) and the marks of whoever works in it (Hermes, or a harness it handed work to such as Claude Code or
+Codex); its x archives the thread in Hermes, never deletes it. Under the bots, TERMINALS lists the terminal sessions
+you start yourself (a Shell, or a coding CLI such as Claude Code or Codex), grouped by folder; each row carries the
+official logo of the CLI running in it. Above the bots, Tasks lists open issues and pull or merge requests read-only
+through your own `gh` or `glab`, and starts a thread from one; Linear shows a connect screen. Ctrl+` opens a bottom
+terminal panel running your own login shell in the open thread's folder. It is part of this repository but is not
+part of the `omh` Python package.
+
+Boundary: [`docs/OMHER-BOUNDARY.md`](../../docs/OMHER-BOUNDARY.md).
+
+When Hermes sends a public progress update during a turn, the main chat and threads show it as a separate
+live note, not part of the final reply. Raw Hermes reasoning stays hidden. These notes are not reconstructed
+when the app reloads chat history. Hermes controls whether it sends them (`display.interim_assistant_messages`).
+
+## Install
+
+**One command.** It installs Hermes Agent and oh-my-hermes if they are missing, then omher
+(macOS, Windows and Linux x86_64). Download buttons are on [omher.app](https://omher.app/).
+
+```sh
+curl -fsSL https://omher.app/omher | sh
+# same as: curl -fsSL https://raw.githubusercontent.com/rlaope/oh-my-hermes/main/install.sh | sh -s -- omher
+```
+
+```powershell
+irm https://omher.app/omher.ps1 | iex
+# same as: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/rlaope/oh-my-hermes/main/install.ps1))) omher
+```
+
+The installer copies omher into `/Applications` (or `~/Applications`) on macOS, runs the Windows installer
+silently for your user, and on Linux puts the AppImage at `~/.local/bin/omher` with an app menu entry. `OMH_WITH_HERMES=0` skips installing Hermes; `OMH_WITH_DESKTOP=0` skips the app.
+Without `omher` the one-liner installs only the `omh` command, as before.
+
+![The omher desktop app in dark mode: a bot list on the left, and a chat with the bot Kami that reports a nightly digest from Discord, picks up a Slack thread about 502 errors, runs four steps and answers with the fix](../../assets/omher-in-use-dark.webp)
+
+**If you install the app first**, it checks for Hermes on its first launch. When Hermes is missing it shows
+"omher needs Hermes and oh-my-hermes" with an **Install** button that runs the same one-liner without the app
+(`OMH_WITH_DESKTOP=0`), shows the output, and opens your bots when it finishes. omher needs Hermes only; OMH comes
+along because the installer sets both up. This is the only program omher runs besides its bridge
+([boundary rule 12](../../docs/OMHER-BOUNDARY.md)).
+
+### Download
+
+omher is open source and ships as plain installers on the
+[GitHub Releases page](https://github.com/rlaope/oh-my-hermes/releases?q=omher&expanded=true) (tags `omher-v*`).
+There is no App Store build. It runs on [Hermes Agent](https://github.com/NousResearch/hermes-agent) on the same
+machine and finds Hermes' Python on its own (see "Where omher looks for Hermes" below); when it finds none, the
+first launch offers to install it, as described above.
+
+**macOS (11 or later).** Install with the one command, in Terminal:
+
+```sh
+curl -fsSL https://omher.app/omher | sh
+```
+
+This is the way to install on a Mac, and the macOS buttons on omher.app copy this line instead of downloading a
+file. omher is ad-hoc signed, not notarized, so a `.dmg` downloaded in a browser is stopped on first launch with
+"Apple could not verify omher is free of malware". `curl` sets no download flag, so the command's copy opens
+without that prompt.
+
+If you already downloaded `omher-<version>-macos-arm64.dmg` (Apple Silicon) or `-macos-x64.dmg` (Intel) from the
+releases page and dragged omher into Applications, allow it once:
+
+- **macOS 15 (Sequoia) or later:** close the warning, open **System Settings › Privacy & Security**, scroll down
+  to Security and click **Open Anyway** next to omher, then **Open** when the warning comes back. Right-click ›
+  Open no longer gets past the warning on these versions.
+- **macOS 14 or earlier:** right-click omher in Applications, choose **Open**, then **Open** again.
+
+After that it opens normally. The same thing in one Terminal line, which also helps when macOS says the app
+"is damaged":
+
+```sh
+xattr -dr com.apple.quarantine /Applications/omher.app
+```
+
+
+**Windows 10/11 (x64).** Download `omher-<version>-windows-x64-setup.exe` (installs for your user, no admin) or
+the `.msi`. The installer is not code-signed, so SmartScreen may say "Windows protected your PC": choose
+**More info**, then **Run anyway**. The installer fetches Microsoft's WebView2 runtime if it is missing.
+
+**Linux (x86_64).** Download `omher-<version>-linux-x64.AppImage`, make it executable and run it:
+`chmod +x omher-*.AppImage && ./omher-*.AppImage`. It needs WebKitGTK 4.1 and FUSE 2 (`libfuse2`; Ubuntu 24.04
+calls it `libfuse2t64`), which most desktops already have. A `.deb` is on the same release. The in-app update
+button replaces the AppImage in place; a `.deb` install is updated by installing the next `.deb` by hand.
+Details and troubleshooting: [`docs/omher-linux.md`](../../docs/omher-linux.md).
+
+Check a download against `SHA256SUMS.txt` on the same release:
+`shasum -a 256 <file>` (macOS), `sha256sum <file>` (Linux) or `certutil -hashfile <file> SHA256` (Windows).
+
+### Where omher looks for Hermes
+
+1. `OMHER_HERMES_PYTHON`, if set (any Python that can import Hermes).
+2. `HERMES_HOME/hermes-agent/venv` (then `.venv`), if `HERMES_HOME` is set.
+3. The installer's default home: `~/.hermes/hermes-agent/venv/bin/python` on macOS and Linux,
+   `%LOCALAPPDATA%\hermes\hermes-agent\venv\Scripts\python.exe` on Windows.
+
+### No Hermes here: connect to a server
+
+If Hermes runs on a server you reach over SSH, nothing needs to be installed on this computer. On the first screen pick
+**Connect to a server (SSH)**, choose a host from `~/.ssh/config` or type `user@host` (key or ssh agent login only),
+press Check to see the server's bots, then Connect. omher saves `~/.omher/remote.json`, starts no local bridge or
+Python, and keeps one `ssh` link (the same one Remote machines uses) to that server's own omher bridge, reconnecting
+when it drops. Settings › General › Server has Change server and Use this computer, which deletes the file.
+Terminals stay this computer's own, apart from a terminal opened on that server itself (rule 68); handing a bot a folder here and remote machines are off. `BOUNDARY.md` rule 47.
+
+## Architecture
+
+```
+UI (React in a Tauri window)  ⇄  bridge (Python, loopback WebSocket)  ⇄  the person's own Hermes gateway
+```
+
+- **UI** (`src/`): talks only to the bridge, through the protocol in `src/lib/protocol.ts`.
+- **Shell** (`src-tauri/`): starts the bridge with Hermes' own Python, reads its `OMHER_BRIDGE_READY` line,
+  hands the UI a `ws://127.0.0.1:<port>/?token=<random>` URL, and stops the bridge when the app exits. If the
+  bridge cannot start, the UI shows the error with a Retry button; if the reason is that Hermes is missing, it
+  shows the first-run Install screen instead (`src-tauri/src/setup.rs` holds its one fixed command). A bridge that
+  dies after it was ready is started again on a new port, up to five times in a row after quick deaths (waits of
+  0.5 s, 1 s, 2 s, 4 s, 8 s); a sixth quick death in a row shows the error in a bar with Retry, over nothing else,
+  so the app and its terminals stay usable. The UI asks for the new URL when it reconnects.
+- **Bridge** (`bridge/omher_bridge.py`): uses Hermes' `connect_gateway`, one connection per profile. It binds
+  127.0.0.1 only and refuses any connection without the launch token.
+- **Mock bridge** (`e2e/mock-bridge.mjs`): the same protocol, scripted, for the Playwright tests.
+- **Chat bubbles and composer** (`src/chat/parts/`): an answer and a message you sent each carry a quiet copy button,
+  shown on hover, that puts only that message's text on the clipboard; a message still held in the steer queue has none
+  until it goes out (`e2e/copy-prompt.spec.ts`). In a bot's main chat and its threads, ArrowUp on the composer's first
+  line recalls that chat's earlier prompts, newest first, and ArrowDown on the last line steps back to newer ones and
+  then to the unsent draft (Alt+ArrowUp/ArrowDown do the same from any line); editing a recalled prompt makes it the
+  draft and leaves the history as it was. A held message joins the history once it is sent, a message Stop dropped
+  never does, and a failed send stays in it to try again. An open picker (`$` skill, `/` command, `./thread`) keeps its
+  arrows, and inside a multi-line draft the arrows move between lines (`src/chat/parts/promptHistory.ts`,
+  `e2e/prompt-history.spec.ts`).
+- **While it answers** (Settings › General): a message sent while a bot is answering waits in the steer queue until
+  the turn ends (the default), or, set to Steer, is steered into the running answer at once, as its Steer button
+  would; a message behind another held one still waits its turn (`e2e/steer-queue.spec.ts`).
+- **Voice** (`src/chat/voice/`, `e2e/voice.spec.ts`): in a bot's main chat and its threads the composer has a
+  microphone. Press it to record in omher's own window (a dot and the time show while it records), press it again or
+  Enter to stop, Cancel or Escape to throw the recording away; it stops by itself after 3 minutes or 20 MB. The bot's
+  own Hermes turns the recording into text (`POST /api/audio/transcribe` on its gateway), which goes into the draft at
+  the caret like typed text, undo included, and is never sent by omher; a quiet line then names the provider Hermes
+  used, or says no speech was heard. An answer has a speaker beside its copy button: Hermes reads the answer's text
+  aloud (`POST /api/audio/speak`), in parts of at most 1500 characters so a host without ffmpeg still reads all of it,
+  up to the answer's first 20,000 characters, played here with Stop. Stop, starting another answer, switching chats or
+  closing the chat ends what plays and asks for no later part (one already asked for is made by Hermes and dropped
+  when it arrives); while the microphone records or waits for its transcript, read aloud is off. Before the first use
+  per bot a notice says where the recording or the text goes and which provider the bot's config names (Hermes'
+  default text-to-speech, `edge`, is Microsoft's online service); Continue is remembered on this computer, Escape is
+  Cancel. The bridge sends both requests to the bot's own gateway on loopback with a one-use ticket. omher keeps no
+  recording and no audio; a transcript stays in the box like anything typed until it is sent or cleared, and read
+  aloud sends only the answer already in the chat. A Hermes whose gateway listens over https is not used for voice
+  (omher has no TLS client for it). A bot on another computer and remote-only mode have voice off with the reason. On macOS the
+  first press brings up macOS' own microphone dialog; on Windows, WebView2's; on Linux see
+  [`docs/omher-linux.md`](../../docs/omher-linux.md). `BOUNDARY.md` rule 54.
+- **Browser steps and their screenshots** (`src/chat/activity/browserSteps.ts`, `e2e/browser-steps.spec.ts`): in a
+  chat's step list ("Worked for … · N steps") a bot's `browser_exec` step reads as the label the bot wrote for it
+  ("Opening the shop's login page"), or "Used the browser" when it wrote none; a `browser_cdp` step as "Ran browser
+  command" and its CDP method; a page dialog as accepted or dismissed; a saved login as what was done (filled, saved,
+  a code entered). The code, the CDP params, the text typed into a dialog and the calls' results stay in the bridge,
+  in the main chat, a subagent's step and the Plans session view alike; a label keeps the bot's own words with
+  secret-shaped text masked. When Hermes names the screenshot a browser or computer-use step captured, the bridge
+  reads that file at the step's end (Hermes' default capture file is overwritten by the next capture), only from the
+  bot's own `cache/` and `image_cache/` folders and its own browser-harness tmp folder, as a regular PNG, JPEG, GIF or
+  WebP of at most 5 MB with one name, reached through no link, and the step's row shows a small thumbnail that opens
+  the image full size. A bot whose `cache/` (or `image_cache/`) folder is itself a symbolic link shows no
+  screenshots: such a folder is not read through. The page keeps the newest 8 a chat and 16 in all, in memory only:
+  after the app reloads, and for a chat read back from Hermes, the steps have no screenshot. For a bot on another computer that computer's bridge
+  reads the file and sends it over the SSH link, checked again here. There is no live view of the browser: Hermes
+  sends no stream of the page and no address or title, so omher has nothing to show while it works.
+  `BOUNDARY.md` rule 53.
+- **New bot** (`src/addbot/NewBot.tsx`, BOUNDARY rule 44): the sidebar `+` › New bot lists oh-my-hermes' bot
+  templates (`omh --hermes-home <root> profile bot-templates --json`, through rule 43's `omh` runner) beside No
+  template; Create checks the name against Hermes' own profile rule and runs Hermes' `hermes -p default profile create
+  <name> --no-alias`, and with a template sends the new bot's main chat one `/omh-bot-template` line that the bot
+  applies with its own approvals, every schedule paused. A new profile sees oh-my-hermes' skills once the person runs
+  `omh apply --profile <name>` (that profile only, no restart; omher shows the command and never runs it) or the next
+  `omh update`; until then the gallery, and later the bot's page, wait for Apply template (`e2e/new-bot.spec.ts`).
+- **Link chips** (`src/chat/parts/linkKinds.ts`, `e2e/links.spec.ts`): a link in a message shows as the service's mark
+  and what it points at, read from the address alone (nothing is fetched): GitHub, Slack, Discord, Google (Docs,
+  Sheets, Slides, Forms, Drive, Calendar events and booking pages, Meet, Gmail, Maps, Search), X, LinkedIn, YouTube,
+  Notion, Linear, Figma, npm, Jira and Confluence Cloud (`*.atlassian.net`), Sentry, Asana, Todoist, ClickUp and
+  GitLab (`gitlab.com`); another page on an Atlassian site is a generic Atlassian chip. A self-hosted Jira or GitLab,
+  or a lookalike host, stays a plain link named by its real host.
+  An `obsidian://` note link is named the same way but is text: omher opens only web links and messenger threads.
+- **Remote machines over SSH** (`src-tauri/src/peers.rs`, `src/peers/`): the sidebar `+` › Connect over SSH (or the
+  chip under a bot's `omher-peer` reply, or Settings › Remote machines) takes a host from `~/.ssh/config` or
+  `user@host`, checks it and shows the exact `ssh` command, the Hermes found there and its bots; only Connect saves it
+  to `~/.omher/peers.json`. The shell runs the person's own `ssh` with a fixed argv (`BatchMode=yes`, so a key or the
+  ssh agent only; a host that wants a password is told to run `ssh-copy-id`), copies omher's bridge to the other
+  computer's `~/.omher/peer/` (nothing else is written there) and forwards its loopback port. The other computer may
+  be macOS, Linux, or Windows with an OpenSSH server whose login shell is POSIX (Git Bash, MSYS2 or Cygwin as
+  `DefaultShell`); on Windows the remote side finds the Hermes the Windows app installed under `%LOCALAPPDATA%\hermes`.
+  The local bridge then lists that computer's bots as `<peer>:<name>`, marked **SSH · <name>** in the sidebar, header
+  and Settings; folder chats and Restart stay on this computer. The link reconnects with backoff when it drops.
+  `BOUNDARY.md` rule 31.
+- **A terminal on another computer** (`src-tauri/src/rterm.rs`, `src/sessions/rterm.ts`): the TERMINALS `+` menu's "On
+  <computer>" runs your own `ssh` to a connected Remote machine (or the server, in remote-only mode) with a fixed argv,
+  after an `ssh -G` look of that start, attached to the tmux session `omher-<link id>` there; a dropped link is tried
+  again with backoff, Close detaches and End session ends the tmux session. Needs tmux there. `BOUNDARY.md` rule 68.
+- **Continue a conversation on another computer** (`src-tauri/src/conv_move.rs`, `src/sessions/convMove.ts`): a Claude
+  Code row's "Continue on another computer…" checks a connected Remote machine with one read-only `ssh`, and on Move
+  stops the row, copies its conversation file into that computer's Claude Code project folder of the same path (size
+  and sha256 checked there, never overwriting) and opens a terminal row there running `claude --resume`. Nothing here
+  is deleted. `BOUNDARY.md` rule 70.
+- **Threads, TERMINALS and Tasks** (`src/threads/`, `src-tauri/src/sessions.rs` with `src/sessions/`, `src-tauri/src/tasks.rs`
+  with `src/tasks/`): work you hand a bot goes into threads under that bot's row (see the top of this file). Below the
+  bots, TERMINALS holds terminal sessions only; chat-mode CLI sessions are replaced by bot threads, so there is no
+  Chat | Terminal choice, and a chat-mode session saved by an earlier version is not listed. Its `+` (⌘N or ⌘T)
+  offers the Shell first, then the agents found on `PATH` and in the usual install folders (`~/.local/bin`, Homebrew,
+  npm/pnpm/bun globals, `%APPDATA%\npm`) with their official marks, the missing ones dimmed with their install line;
+  the folder chip picks the folder (the last one used, else home; recent folders, Choose folder… or home), and picking
+  an agent starts it at once. Rows are grouped by folder under its git branch; each card shows its status (a spinner
+  while the program works: it prints steadily or reports progress, while the echo of typing, an idle animation and a
+  once-a-second status line do not count; a check or an x when the program ends), the mark of the CLI in the foreground (a Shell running
+  `codex` shows Codex's), its name and age, and on its second line the CLI and the last line it printed. ⌘⇧] and ⌘⇧[
+  step through the terminals, and BOTS and TERMINALS scroll on their own. Up to four sessions share the view as a
+  split: ⌘D / ⌘⇧D (Ctrl+Shift+D / Alt+Shift+D off macOS) splits with a new Shell, a row dragged onto the terminal
+  goes on the side it is dropped, and a pane's grip moves it. The header drags too: a session on its own, dragged by
+  its header onto its terminal, merges with the next session of its folder in the sidebar's order (the one before it
+  when it is the last; a row a search or a collapsed folder hides counts too), the preview naming that session; back
+  onto the header, or Escape, changes nothing. In a split the header moves the focused pane (not while zoomed). The
+  header's x closes the focused pane (the session stays listed), or a lone session as its row's x does: undoable
+  while it runs, else after the row's Stop? question. A session ends with its program and comes
+  back after a restart waiting for Resume. DSH has no terminal view and is not offered there. The program runs in a
+  pseudo-terminal (`portable-pty`: a Unix PTY on macOS, ConPTY on
+  Windows) drawn with xterm.js. Settings › Terminal picks how every session terminal looks: a theme for the dark app
+  theme and one for the light (omher's own two, plus 36 carried over from Orca with their licences in
+  `THIRD_PARTY_NOTICES.md`), font, size, line height, cursor, scrollback, contrast and padding, kept on this
+  computer (`src/sessions/term/`). In a terminal, Cmd/Ctrl+F finds in the scrollback and Cmd/Ctrl+click opens a web
+  link in the browser. The shell reads a program only as far ahead of the terminal as the terminal has drawn (2 MiB
+  at most), so a runaway program holds memory flat and Ctrl+C is answered at once. The UI sends only an agent id (`claude`, `codex`, `omo`, `dsh`, `omh`, `pi`, `omp`, `grok`, `opencode`, `gemini`, `qwen`, `kimi`, `copilot`, `cline`, `agy`); the shell
+  refuses anything else and never takes a command line or arguments. Closing a session or quitting the app stops
+  the program. In a plain browser (dev, e2e) a mock host echoes what you type instead. A row's first line is the
+  session's name: the one you gave it (double-click or right-click › Rename), else the title the agent gave the
+  conversation, else the CLI's name. Right-click › Hand to <bot> on a row (on a split card's cell, and on a row of the
+  right panel's Worktrees tab) opens a small card (`src/handover/`): pick the bot, add an optional goal line, and Open thread
+  starts a thread under that bot whose first message names the folder, its branch, a short git status and diff stat
+  (when the folder is in one of that bot's worktrees; otherwise the bot is asked to read them itself) and the goal.
+  Nothing moves on disk, the session stays open and omher types nothing into it (`BOUNDARY.md` rule 10). Above the
+  bots, the Tasks row opens the Tasks page: open issues and pull or merge requests of the repository, read-only
+  through your own `gh` or `glab` (`BOUNDARY.md` rule 33), with a drawer for
+  one item and Start in thread, which opens a thread under the bot you pick with the issue as its first message.
+  Linear shows a connect screen that opens the Apps page for the bot; omher keeps no Linear key.
+  The page's "나" (Me) scope (`src/tasks/MeView.tsx`, `src-tauri/src/gh_me.rs`) lists, across every repository, the
+  open pull requests asking for your review, your open pull requests, the open issues assigned to you and the last
+  week's mentions, for the GitHub accounts you add in Settings › Accounts › GitHub (the ones your `gh` is signed in
+  to), with what needs action first; the sidebar's Tasks row counts the review requests. A non-active `gh` account is
+  read with its token passed only to that one `gh` call (`BOUNDARY.md` rules 18 and 33).
+  The "GitHub" scope (`src/tasks/DashView.tsx`, `src-tauri/src/gh_dash.rs`), one click from the sidebar's GitHub row
+  once a github.com account is added, is a dashboard on one screen: the repositories you pin (and ones found in your
+  folders to pin) on the left, their open pull requests in GitHub's list style with the tabs All and Review requested
+  in the centre, and their recent Actions runs above their latest releases (with the commits the default branch has
+  since) on the right. Read-only, as the account that owns each repository (`BOUNDARY.md` rule 51).
+- **A thread's pull requests** (`src/threads/prs.ts`, `src/threads/ThreadPrs.tsx`, the bridge's `thread.prs`): when a
+  bot's answer in a thread links a pull request by its full `https://github.com/<owner>/<repo>/pull/<n>` address
+  (whoever's PR it is), the thread's row shows the newest one's number, state (open, draft, merged, closed) and, for
+  an open PR or a draft, its checks (passing, failing, running); the transcript shows a card under the answer that
+  named each (the newest three) with the repository, which opens the PR in the browser on a click, and Refresh. An
+  open PR with failing checks lists its thread in Needs you and rings at most once per failing head commit, never
+  twice for one PR within 6 hours. The bridge reads the thread's own saved rows from the bot's `state.db`, across Hermes'
+  compression of it (read only, no gateway call, again only when the thread has a new row) and asks your own `gh` with the same one fixed
+  `gh pr view` the Plans graph uses, sharing its 5 minute cache, at most 4 calls at once and 30 a minute (threads at
+  most 20). A row in view or a thread in Needs you is read again every 5 minutes at the soonest while its PR may
+  still change (twice as long after each failed read, up to an hour; a minute after the cap held it back), also while
+  the window is hidden; a thread is also read when opened, after its turn ends and on Refresh, two at most at a time.
+  Without `gh`, a login or the network the mark shows the number only (`BOUNDARY.md` rules 21 and 40,
+  `e2e/thread-prs.spec.ts`).
+- **A thread's model** (`src/threads/ThreadChat.tsx`, `src/chat/model/ModelPicker.slot.tsx`): a thread starts on its
+  bot's model, and the right end of its header holds the same model and reasoning control as the main chat's. A pick
+  there changes that thread only (`chat.set_model` with the thread as `session`, Hermes' own `session.mutate` on
+  that session): the bot's main chat, its other threads and the model a new thread starts on stay as they were. The
+  list is the bot's (`models.options`); the current pick, the level its route sends and that route's levels are the
+  thread's own (`thread.open`, `thread.create`); until the thread is read the control names no model and stays shut.
+  A bare `/model` typed while the thread's turn runs opens that control, and a pick then applies from the thread's
+  next turn (`e2e/thread-model.spec.ts`, `bridge/tests/test_threads.py`).
+- **Split card** (`src/sessions/SplitLayoutCard.tsx`, `splitCard.ts`): while the search box is empty, each TERMINALS split
+  (2 to 4 panes) is one card at the top of the list, drawn like the split itself: one cell per pane in its real place and
+  proportions, each with the CLI's mark, the session's name and its last line. Its members are not listed again as rows.
+  Text follows the cell's size: name and mark on one line in a short cell, mark beside the name in a normal one, and the
+  mark above the name in a tall, narrow one. The open pane has a solid accent edge. Other cells show their state on the
+  edge: a light segment circling it while output flows (and, after a minute, how long it has been busy: `14m`, `2h`,
+  dimmer after ten minutes), a flowing dashed edge while the session reports background work, an amber blinking edge
+  when a bot asks to type into it, a soft accent edge breathing slowly when it rang unseen, a red edge after an error. A click focuses that pane and a
+  right-click opens the row's menu. The band under the card is a height grip: drag it, press ↑ or ↓ (16 px), or double-click
+  for the default. The height is kept with that split across restarts and layout changes. With reduced motion
+  nothing moves: a busy cell gets a thin steady edge and a waiting cell a steady amber one. A terminal's bell, OSC 9
+  message or progress done is shown as news (an accent dot on its row, that soft edge on its cell), since it may mean
+  it finished as well as that it waits; the amber warning sign is kept for a request omher knows about. A terminal that reports no
+  background work never shows the dashed edge. The Plans panel keeps its own split map.
+- **ACP agents** (`src-tauri/src/acp_chat.rs`): one adapter for agents that speak the Agent Client Protocol
+  (JSON-RPC on stdio), one table row per agent. OpenCode (`opencode acp`) is the first. omher turns off the
+  protocol's file and terminal capabilities, so the agent uses its own tools; its permission requests become
+  approval cards with Deny and Allow once (OpenCode's "Always allow" saves a project rule, so omher does not
+  offer it). Before OpenCode starts, omher reads its resolved rules (`opencode agent list`) and starts it with
+  ask rules built from them: what you allow asks first, what you deny stays denied. If omher cannot confirm OpenCode
+  kept them, it does not start OpenCode. Gemini CLI (`gemini --acp`), Qwen Code (`qwen --acp`), Kimi Code
+  (`kimi acp`), Copilot CLI (`copilot --acp`), Cline (`cline --acp`) and Google's Antigravity CLI (`agy acp`) are rows
+  of one list in the shell
+  (`src-tauri/src/acp_agents.rs`: program, argument, sign-in and install lines, mark), which the agent look-up hands
+  to the UI; they use their own approval requests, with no permission override from omher. Antigravity CLI 1.5.16
+  signed-in turns are checked against recorded runs (`tests/fixtures/acp/agy-*.jsonl`); the other five generic ACP
+  agents' signed-in turns have not been tested. An agent that is not signed in
+  ends its session with one line naming its own sign-in command (`gemini`, `kimi login`, `cline auth`, `agy acp --login`, ...) and
+  Open in Terminal; omher never signs in for it and never takes a key.
+- **Your own ACP agents** (Settings › Agents, `src-tauri/src/custom_agents.rs`): the page lists every offered
+  agent read-only with its tier (Main / ACP / Built-in) and whether it is installed, then yours. Add agent takes a
+  name, a program (a name on the search path or a full path), its ACP arguments (default `acp`) and an optional
+  install line, never a key. Save opens a card with the exact command omher will run, resolved now; only its Add
+  writes `~/.omher/custom-agents.json`. The shell checks every entry each time it reads that file and never runs one
+  that fails; it starts yours with no shell, through the same ACP adapter, with no rule rewriting, and its session
+  says that approvals follow the agent's own settings. Remove ends its open sessions.
+- **A bot can draft one; you confirm it.** "Ask the bot" on Settings › Agents only puts a request in the current
+  bot's composer. A bot proposes an agent with one fenced block in its reply, which still shows as a code block:
+
+  ````
+  ```omher-agent
+  {"name": "Cursor Agent", "program": "cursor-agent", "args": ["acp"], "install": "npm install -g @cursor/agent"}
+  ```
+  ````
+
+  One JSON object; unknown keys are ignored; `args` is a list (default none) and is never split again. Each block
+  gets one "Add agent" chip under the reply that opens the same confirm card, with "Proposed by <bot>"; the shell
+  checks the draft again (`custom_agent_bot_preview`, no write) and only the card's Add saves it. Bot drafts are
+  stricter than the form: a shell, interpreter or launcher program (`sh`, `bash`, `python`, `node`, `env`, `sudo`,
+  `open`, `xargs`, ...) or a built-in agent's program is refused, and the chip shows disabled with the reason. Drafts
+  are read only from the bot's replies in its main chat and Hermes folder chats, never from tool output, Slack or
+  Discord sessions, or a SESSIONS agent's chat.
+- **The + menu stays short.** It lists the agents installed on this computer, Claude Code, Codex and OmO (the main
+  agents) first, then the other built-ins, then the list's ACP agents; the rest fold under one More agents row, each with its whole install line (a click copies it). Continue a conversation stays under that row, there as
+  the menu first opens.
+
+Rules the code keeps:
+
+- **Read-only elsewhere.** `chat.send` reaches only the bot's main chat (the session titled `Bot Chat`). Other
+  sessions are listed and their history read, never resumed, answered, interrupted or written to.
+- **Files go the same way.** The composer's + (or a drop, or a paste) stages each file with `chat.attach`, which
+  calls Hermes' own `image.attach_bytes`, `pdf.attach` or `file.attach` in the chat it is sent in (the main chat or
+  one of the bot's threads), then `chat.send` sends the text there. 20 files, 100 MB each; if one attach fails, nothing is sent.
+- **Loopback only.** The bridge listens on 127.0.0.1 and talks to the gateway Hermes itself runs on this machine.
+- **No model calls of its own.** Every model call is Hermes'. omher has no API key. Its one HTTP use is voice
+  (above): Hermes' own two audio routes on the bot's own gateway, on loopback, which use the provider its config names.
+- **Sessions run only allow-listed agents.** Only when you start one, only `claude`, `codex`, `omo`, `dsh`, `omh`, `pi`,
+  `omp`, `grok`, `opencode`, `gemini`, `qwen`, `kimi`, `copilot`, `cline` or `agy` (Antigravity), with no arguments besides the fixed chat mode and a conversation id to continue, in the folder you
+  picked; stopped when the session is closed or the app quits.
+- **Automations and plugins change only through the bot.** The Automations page reads each profile's
+  `cron/jobs.json` and changes a job only with that bot's `cron.manage` (add, pause, resume, remove); Run now and
+  Edit are chat messages. The Plugins page reads the catalog cache and the profile's plugin folder names and changes
+  a plugin only with the bot's `plugins.manage`; installs are catalog-only, inspected first and confirmed.
+- **Apps through the bot's own Hermes.** The Apps page (`src/apps/`, the plug in the sidebar's foot) lists Hermes' MCP
+  catalog and its integration skills (Google Workspace, Obsidian, Apple Notes and the rest) for one bot, grouped work
+  apps, ops and data, then the rest, each with its state: not connected, connected, turned off, needs sign-in, or state
+  unknown when the bot's config cannot be read. Connect, Sign in and Remove run that bot's own
+  `hermes -p <bot> mcp install|login|remove <name>` (`BOUNDARY.md` rule 41); the sign-in is Hermes' own browser page,
+  a value an install asks for is typed in a terminal, and omher never sees a key or a token. Skills only show their
+  state.
+- **Computer use through Hermes' own commands.** Settings › Computer (`src/settings/computer/`) says whether a bot may
+  click and type in this computer's apps with Hermes' `computer_use` toolset. This computer shows the system, Hermes'
+  cua-driver and its version, each of the driver's checks, the macOS grants (Accessibility, Screen Recording) and
+  one ready line, read through `hermes -p default computer-use permissions status --json`; Install runs Hermes'
+  `computer-use install`, Grant access (macOS only) its `computer-use permissions grant`, and Check again reads it
+  again. Bots has one switch per bot, read from the bot's own gateway and the profile's `agent.disabled_toolsets`;
+  flipping it runs `hermes -p <bot> tools enable|disable computer_use` and reads the switch back, and a failed flip
+  says whether Hermes left it as it was, omher cannot tell, or nothing was asked. A change reaches the bot's new
+  threads at once and its main chat after the bot restarts. For a bot whose config sets `agent.coding_context:
+  focus`, the row says its chats in a code folder get Hermes' coding tools, without computer use. A bot on another computer, every bot while omher uses a server, `HERMES_TUI_TOOLSETS` set in omher's
+  own environment and an offline bot each show the switch off with the reason. In a chat a computer-use step reads as
+  its action and app ("Clicked in Safari"); outside Hermes' own approval card, which shows the start of what a `type`
+  or `key` action will enter so the person sees what they approve, what the bot types never reaches the page.
+  `BOUNDARY.md` rule 52.
+- **A bot's page** (Settings › Bots › the bot; the row menu's Edit bot, or Edit in the Details panel): its picture and
+  name (editable), then who it is, read-only. Persona is the profile's `SOUL.md` as plain text with its size; Memory is
+  Hermes' built-in `memories/MEMORY.md` and `memories/USER.md`, each as its entries with its characters against the
+  limit `config.yaml` sets and an Off mark when it is switched off; then the bot's automations (Open in Automations
+  shows them filtered), its sessions elsewhere and its open threads with their status. The bridge reads the three
+  files with `bots.page` when the page opens and on Read again, at most 1 MB each, only the fixed paths and never
+  through a link (`read_bot_page`). Edit writes nothing: it opens the bot's main chat with a request added after what
+  the person already typed there, for them to finish and send. A bot on another computer is read by that computer's own bridge over the SSH link.
+  `BOUNDARY.md` rule 42.
+- **A bot's messaging platforms.** A bot whose Discord, Slack or other platform failed to connect, was disconnected or
+  is reconnecting says so on its sidebar row ("Discord disconnected"; a reconnect Hermes runs by itself only once
+  Hermes flags it or after 10 minutes), and its page's Messaging section gives each
+  platform's state, since when, why, Hermes' own words and the fix: for a Discord privileged-intents refusal the
+  intents and where to turn them on (with a link to the Developer Portal), then Hermes' `hermes -p <gateway> gateway
+  restart` to copy. omher runs and changes nothing for it. The bridge asks OMH's own read-only
+  `omh hermes platforms` (`bots.platforms`, `PlatformStates`), once per 30 seconds at most, and opens no Hermes log
+  itself; a state OMH cannot place is "not known", and without `omh`, or when a bot's logs could not be read, the
+  section says it cannot tell. A bot on another computer is not read.
+  `BOUNDARY.md` rule 43.
+- **A Slack briefing with nothing to set up.** For a bot whose Hermes profile has Slack connected, omher sets up one
+  automation, `omher-brief`, by itself: every 15 minutes the channel-watch collector checks the Slack channels the bot
+  shares with you and wakes the bot only when something needs you (someone asked you and got no answer, a thread it
+  told you about moved, you just came back, or enough happened in your working hours). The bot then tells you one
+  thing in its chat, or nothing. A line in that chat says so once, with Turn off; removing the job in Automations
+  stops omher from ever creating it again. A Mac that sleeps pauses it; a bot on an SSH remote is set up there by
+  its own bridge. Slack only for now.
+- **Four languages.** English, Korean, Japanese and Chinese (`src/i18n/`), picked in Settings › General › Language.
+
+## Develop
+
+Needs Node, pnpm, Rust, and Hermes Agent installed (found as described above). Works on macOS and Windows; on
+Windows run the commands in Git Bash or PowerShell.
+
+```sh
+pnpm install
+pnpm dev                  # the UI alone, against VITE_OMHER_BRIDGE or ws://127.0.0.1:5308/?token=dev
+node e2e/mock-bridge.mjs --port 5308   # the mock bridge for that
+pnpm tauri dev            # the app: starts the real bridge from ./bridge
+pnpm typecheck && pnpm test            # tsc, vitest
+pnpm e2e                  # Playwright (chromium) against the mock bridge
+bash scripts/e2e-shards.sh 3           # the same as 3 shards at once, each with its own ports
+OMHER_E2E_PART=2/4 bash scripts/e2e-shards.sh 2   # one of CI's four Linux runners: shards 3-4 of 8
+(cd src-tauri && cargo test)           # the shell's Rust tests
+(cd src-tauri && cargo test real_agents_print_their_version -- --ignored --nocapture)  # `claude/codex --version` through the PTY
+# bridge tests with a FakeGateway: no Hermes gateway runs, but the bridge imports websockets, pyyaml and ruamel.yaml, so use
+# a Python that has them (the Hermes venv's: ~/.hermes/hermes-agent/venv/bin/python)
+python -m unittest discover -s bridge/tests -v
+pnpm tauri build --debug --bundles app # a debug .app in src-tauri/target/debug/bundle/macos/
+pnpm tauri build --bundles dmg         # macOS release .dmg (ad-hoc signed)
+pnpm tauri build --bundles nsis,msi    # Windows release installers (unsigned)
+```
+
+## Release
+
+Bump `version` in `src-tauri/tauri.conf.json` (and `src-tauri/Cargo.toml`, `package.json`), merge, then push a
+tag `omher-v<version>`. `.github/workflows/omher-release.yml` builds the macOS (arm64, x64), Windows (x64) and
+Linux (x86_64) installers, writes `SHA256SUMS.txt` and attaches everything to a GitHub Release of that tag. No Apple
+Developer or Windows signing certificate is involved: macOS builds use an ad-hoc signature (`signingIdentity: "-"`).
+
+The same run then points the in-app updater at the release by rewriting `latest.json` on the rolling `omher-latest`
+prerelease, which every omher reads. `scripts/release-guard.mjs` (Node built-ins only; its tests run in `pnpm test`)
+guards that write. It always runs from the workflow's own revision, so a hand run on an older tag uses today's guard;
+from the tag being released come only the build and its `src-tauri/tauri.conf.json` (version and pinned key):
+
+- Before the release is made, each updater payload's signature must verify against the key pinned in
+  `src-tauri/tauri.conf.json`, the way the updater checks it, and be signed for the manifest's version. A signing-key
+  mismatch fails the run instead of publishing an update nobody can install.
+- Before the pointer moves, the version it serves now must be lower than the new one (semver, pre-release aware).
+  Re-running an old tag, or an older run finishing last, fails with a message instead of moving every omher back. The
+  first publish (no file yet) passes, and so does a re-run of the pointer job whose read-back failed: the same version
+  with the same payloads and signatures changes nothing. To publish the same version with other contents on purpose,
+  run the workflow by hand with the `republish` input checked; a lower version is refused either way.
+- Also before the pointer moves, each payload, as the tag's release serves it, must verify against the key pinned at
+  the served version's tag (`omher-v<served>`, read with `gh api`): an installed omher checks an update with the key
+  of the version it runs, not the new tag's, so changing `plugins.updater.pubkey` together with the signing secret
+  would publish an update no installed omher accepts. A deliberate key rotation is a hand run with the separate
+  `key_rotation` input checked (off by default). The first publish skips this check.
+- After the upload, the public file is read back (up to 30 times, 10 s apart), and the run fails unless it is the
+  manifest just uploaded.
+
+The `pointer` job does the last two under one concurrency group for every tag, so two releases never rewrite the
+pointer at once, while the builds and each tag's own release still run in parallel. When a third tag queues behind a
+second, GitHub cancels the second's waiting pointer job (its release is already made): re-run it if that version
+should still be the one served.
+
+## Repository rules
+
+Moved verbatim from the repository's `CLAUDE.md`.
+
+omher has its own toolchain (Node + pnpm, Rust, Tauri 2) and its own CI
+(`.github/workflows/omher.yml`: the whole e2e suite on Linux runners, the per-platform specs and builds on macOS
+and Windows, plus the bridge tests;
+`omher-ci.yml` for Linux), which run only when `apps/omher/**`, the boundary
+doc or its test changes. The dev and test commands are in
+`apps/omher/README.md` (Develop); the release steps are in its Release section
+(version in three files, then an `omher-v<version>` tag; `/releases/latest`
+is the OMH package release, not omher's).
+
+- A change that widens what the app sends, writes, reads or runs adds a
+  numbered rule to `docs/OMHER-BOUNDARY.md` and a test in
+  `tests/test_omher_boundary.py`, and raises that test's rule-count cap in the
+  same commit with a comment naming the rule.
+- Every feature must work on macOS, Windows and Linux: no macOS-only `open`,
+  POSIX-only paths or `/dev/urandom`. Releases are unsigned (ad-hoc on macOS);
+  never treat a certificate as a prerequisite.
+- The OMH gates above do not cover the app, and the app's checks do not cover
+  OMH: a PR touching both runs both.
+
+## Credits
+
+Agent and CLI marks in `src/assets/agents/` are the projects' own marks, unedited:
+
+- [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT): Claude Code, Codex, OpenAI, Gemini, Gemini CLI, Grok,
+  Grok Bot, Cursor, opencode, Amp, Cline, GitHub Copilot, Goose, Kilo Code, Junie, Qwen, Windsurf, TRAE, Roo Code.
+  The model marks in `src/ui/modelMarks.ts` come from the same set.
+- pi: `logo-auto.svg` from [pi.dev](https://pi.dev) ([pi-mono](https://github.com/badlogic/pi-mono), MIT).
+- omp: the official mark from [omp.sh](https://omp.sh).
+- OmO: `omo-icon-light.svg` from [oh-my-openagent](https://github.com/code-yeongyu/oh-my-openagent) (its viewBox
+  trimmed to the tile).
+- DSH: DeepSeek Harness's `apps/web/public/favicon.svg` from [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (MIT), drawn in the text colour.
+- OMH: the oh-my-hermes kami mark from this repository.
+
+Each mark belongs to its owner and is used only to name that tool in the app.

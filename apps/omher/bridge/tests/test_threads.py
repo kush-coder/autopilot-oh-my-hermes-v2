@@ -1,0 +1,599 @@
+"""Threads under a bot (`thread.*`): create, list (also after a bridge restart), open, send, remove = interrupt +
+withdraw asks + archive in Hermes. The fake stands in for Hermes' canonical gateway (`session.mutate` rename/archive,
+`request_id` as the create's retry key) and refuses what it refuses; `legacy=True` is the older tui gateway
+(`session.title`, `session.archive`, `idempotency_key`). No Hermes, no network beyond loopback."""
+from __future__ import annotations
+
+import asyncio
+import sys
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+
+import omher_bridge as ob  # noqa: E402
+import test_bridge  # noqa: E402
+from test_bridge import BridgeCase, Env, FakeClient, GatewayRPCError, LEGACY_ONLY, MAIN_STORED  # noqa: E402
+
+
+class HermesStore:
+    """What survives a bridge restart: the profile's saved sessions (Hermes' state.db) and its idempotency keys."""
+
+    def __init__(self):
+        self.rows: dict[str, dict] = {}   # stored id -> {id, title, started_at, message_count, archived}
+        self.keys: dict[str, str] = {}    # retry key (request_id, or idempotency_key on the legacy gateway) -> stored id
+        self.n = 0
+
+
+class ThreadClient(FakeClient):
+    """FakeClient plus the session calls threads use, over a HermesStore shared by every connect."""
+
+    def __init__(self, name, store: HermesStore, **kw):
+        super().__init__(name, **kw)
+        self.store = store
+        self.running: set[str] = set()   # runtime ids whose turn runs
+        self.pending_prompts: dict[str, list] = {}
+        self.thread_info: dict[str, dict] = {}   # stored id -> the model a session-level pick left that thread on
+
+    def _rename(self, sid: str, title: str) -> dict:
+        if any(r["title"] == title and r["id"] != sid for r in self.store.rows.values()):
+            raise GatewayRPCError("request_failed")  # the canonical gateway's answer to a taken title
+        self.store.rows[sid]["title"] = title
+        return {"title": title}
+
+    def _thread_sid(self, session_id: str) -> str | None:
+        sid = session_id[3:] if session_id.startswith("rt-stored-th-") else session_id
+        return sid if sid in self.store.rows else None
+
+    async def rpc(self, method, *, _timeout=None, **params):
+        st = self.store
+        if method == "session.create" and str(params.get("title", "")).startswith(ob.THREAD_PREFIX):
+            self.calls.append((method, params))
+            self.refuse(method, params)
+            key = params.get("idempotency_key") if self.legacy else params.get("request_id")
+            if key and key in st.keys:
+                sid = st.keys[key]
+            else:
+                st.n += 1
+                sid = f"stored-th-{st.n}"
+                # a row only after the first prompt, as Hermes does (no "Untitled" litter)
+                st.rows[sid] = {"id": sid, "title": params["title"], "started_at": 1000.0 + st.n, "message_count": 0,
+                                "archived": False, "saved": False}
+                if key:
+                    st.keys[key] = sid
+            return {"session_id": f"rt-{sid}", "stored_session_id": sid, "messages": [], "subscription_id": f"sub-{sid}",
+                    "info": {**self.model_info, "cwd": params.get("cwd") or "/home/me"}, "revision": 0,
+                    "execution_generation": 0}
+        if method == "session.list" and params.get("title") is None:
+            self.calls.append((method, params))
+            rows = [{k: r[k] for k in ("id", "title", "started_at", "message_count")} | {"source": "tui", "preview": ""}
+                    for r in st.rows.values() if r["saved"] and not r["archived"]]
+            rows.append({"id": MAIN_STORED, "title": "omher · not a thread really", "source": "tui"})  # never listed
+            return {"sessions": sorted(rows, key=lambda r: -float(r.get("started_at") or 0))}
+        if method == "prompt.submit" and params["session_id"].startswith("rt-stored-th-"):
+            self.calls.append((method, params))
+            st.rows[params["session_id"][3:]]["saved"] = True
+            st.rows[params["session_id"][3:]]["message_count"] += 1
+            return {"status": "started", "admission_id": "adm", "execution_generation": 4}
+        if method == "session.mutate" and self._thread_sid(params["session_id"]) and not self.legacy:
+            self.calls.append((method, params))
+            self.refuse(method, params)
+            sid = self._thread_sid(params["session_id"])
+            row = st.rows[sid]
+            if params["expected_revision"] != row.get("revision", 0):
+                raise GatewayRPCError("revision_conflict", {"reason": "revision_conflict",
+                                                            "revision": row.get("revision", 0)})
+            op, payload = params["operation"], params["payload"]
+            if op == "rename" and set(payload) == {"title"}:
+                out = self._rename(sid, payload["title"])
+            elif op == "archive" and set(payload) == {"archived"}:
+                row["archived"] = payload["archived"]
+                out = {"archived": payload["archived"]}
+            elif op == "model" and "model" in payload and set(payload) <= {"model", "provider"}:
+                # a session-level pick: that session's own route, the profile's default and the main chat untouched
+                self.thread_info[sid] = {**self.thread_info.get(sid, self.model_info), **payload}
+                out = {}
+            elif op == "reasoning" and set(payload) == {"effort"}:
+                self.thread_info[sid] = {**self.thread_info.get(sid, self.model_info), "reasoning_effort": payload["effort"]}
+                out = {}
+            else:
+                raise GatewayRPCError("invalid_params")
+            row["revision"] = row.get("revision", 0) + 1
+            return {"session_id": params["session_id"], "operation": op, "revision": row["revision"], **out}
+        if method == "session.title" and params["session_id"].startswith("rt-stored-th-"):
+            self.calls.append((method, params))
+            self.refuse(method, params)
+            if any(r["title"] == params["title"] for r in st.rows.values()):
+                raise GatewayRPCError("Title already in use")
+            st.rows[params["session_id"][3:]]["title"] = params["title"]
+            return {"pending": False, "title": params["title"]}
+        if method == "session.resume" and str(params.get("session_id", "")).startswith("stored-th-"):
+            self.calls.append((method, params))
+            sid = params["session_id"]
+            return {"session_id": f"rt-{sid}", "stored_session_id": sid, "running": f"rt-{sid}" in self.running,
+                    "messages": [{"role": "user", "text": "first", "timestamp": 1.0, "row_id": 1},
+                                 {"role": "assistant", "text": "answer", "timestamp": 2.0, "row_id": 2}],
+                    "info": dict(self.thread_info.get(sid, self.model_info)), "execution_generation": 5,
+                    "prompts": self.pending_prompts.get(sid, [])}
+        if method == "session.resume" and str(params.get("session_id", "")).startswith("rt-stored-th-"):
+            # by its runtime id, as chat.set_model reads a thread before and after it mutates it
+            self.calls.append((method, params))
+            sid = params["session_id"][3:]
+            return {"session_id": params["session_id"], "stored_session_id": sid,
+                    "running": params["session_id"] in self.running, "messages": [],
+                    "info": dict(self.thread_info.get(sid, self.model_info)),
+                    "revision": st.rows[sid].get("revision", 0), "execution_generation": 5, "prompts": []}
+        if method == "session.archive":
+            self.calls.append((method, params))
+            self.refuse(method, params)
+            st.rows[params["session_id"]]["archived"] = params.get("archived", True)
+            return {"archived": True, "session_key": params["session_id"]}
+        return await super().rpc(method, _timeout=_timeout, **params)
+
+
+class ThreadEnv(Env):
+    def __init__(self, store: HermesStore | None = None, **kw):
+        super().__init__(**kw)
+        self.store = store or HermesStore()
+
+    async def factory(self, stack, path: Path):
+        name = "default" if path == self.home else path.name
+        self.connects.append(name)
+        c = self.clients[name] = ThreadClient(name, self.store, **self.client_kw)
+        return c
+
+
+def ok(r: dict) -> dict:
+    assert r["ok"], r
+    return r["result"]
+
+
+class Threads(BridgeCase):
+    # the main chat's route fake (test_bridge.BotsAndChat), by reference: importing the class would run its tests here
+    COMPAT = test_bridge.BotsAndChat.COMPAT
+    LADDER = test_bridge.BotsAndChat.LADDER
+    hermes_route = test_bridge.BotsAndChat.hermes_route
+
+    async def open(self, env):
+        """A client as the app is one: the bot's main chat is open before its threads are listed."""
+        s = await super().open(env)
+        ok(await s.req("chat.open", bot="kami"))
+        return s
+
+    async def test_interim_progress_is_live_and_scoped_to_its_chat(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami", key="progress"))["thread"]
+            c = env.clients["kami"]
+            for sid, session in (("unattached", None), (f"rt-{tid}", tid), (None, None)):
+                scope = {"sid": sid} if sid else {}
+                turn = sid or "main"
+                c.push("message.start", {}, **scope)
+                c.push("message.interim", {"text": "  "}, **scope)
+                c.push("message.interim", {"text": 42}, **scope)
+                c.push("reasoning.delta", {"text": "private reasoning"}, **scope)
+                c.push("message.delta", {"text": "Checking files.\n", "turn_id": turn, "segment": 0}, **scope)
+                c.push("message.interim", {"text": "Checking files.", "already_streamed": True,
+                                           "turn_id": turn, "segment": 0, "reasoning": "another secret"}, **scope)
+                c.push("message.interim", {"text": "Running tests.", "already_streamed": False}, **scope)
+                c.push("message.complete", {"text": "Tests passed.", "admission_id": f"final-{turn}",
+                                            "response_previewed": True}, **scope)
+            await s.until(lambda ev: any(e["event"] == "turn.end" and "session" not in e for e in ev))
+            self.assertNotIn("secret", str(s.events))
+            self.assertNotIn("private reasoning", str(s.events))
+            for session in (tid, None):
+                ev = [e for e in s.events if e.get("session") == session and e["event"] in
+                      ("turn.start", "delta", "progress", "message", "turn.end")]
+                self.assertEqual([e["event"] for e in ev],
+                                 ["turn.start", "delta", "progress", "progress", "message", "turn.end"])
+                self.assertEqual([e["text"] for e in ev[2:5]], ["Checking files.", "Running tests.", "Tests passed."])
+                self.assertIs(ev[2]["already_streamed"], True)
+                self.assertIs(ev[3]["already_streamed"], False)
+                self.assertEqual(ev[1]["segment_id"], ev[2]["id"])
+                self.assertIs(ev[4]["settles_progress"], True)
+
+    async def test_previewed_null_completion_is_not_the_same_as_silence(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            c = env.clients["kami"]
+            for text in (None, ""):
+                c.push("message.start")
+                c.push("message.interim", {"text": "A preview.", "already_streamed": False})
+                c.push("message.complete", {"text": text, "status": "complete", "response_previewed": True})
+            await s.until(lambda ev: sum(e["event"] == "turn.end" for e in ev) == 2)
+            final = [e for e in s.events if e["event"] == "message"]
+            self.assertEqual([(e["text"], e["settles_progress"]) for e in final], [("", True)])
+
+    async def test_create_list_restart_lists_it_once(self):
+        store = HermesStore()
+        async with ThreadEnv(store) as env:
+            s = await self.open(env)
+            made = ok(await s.req("thread.create", bot="kami", key="press1"))
+            tid = made["thread"]
+            self.assertEqual(tid, "stored-th-1")
+            self.assertEqual(made["title"], "")
+            create = env.clients["kami"].find("session.create")[-1]
+            self.assertTrue(create["title"].startswith("omher · new thread "))
+            self.assertNotIn("cwd", create)  # no cwd: the profile's own default
+            self.assertEqual(create["request_id"], "omher-thread:kami:press1")  # the canonical gateway's retry key
+            self.assertNotIn("idempotency_key", create)  # which it refuses with invalid_params
+            # the same press again (a retry racing a restart) is the same thread, listed once
+            again = ok(await s.req("thread.create", bot="kami", key="press1"))
+            self.assertEqual(again["thread"], tid)
+            listed = ok(await s.req("thread.list", bot="kami"))["threads"]
+            self.assertEqual([t["thread"] for t in listed], [tid])
+            ok(await s.req("chat.send", bot="kami", session=tid, text="OG 대시보드 502 원인 찾기 — gateway 로그부터 봐줘"))
+            c = env.clients["kami"]
+            self.assertEqual(c.find("prompt.submit")[-1]["session_id"], "rt-stored-th-1")
+            self.assertEqual(c.find("session.mutate")[-1]["payload"], {"title": "omher · OG 대시보드 502 원인 찾기 — gateway 로그부터 봐줘"})
+            self.assertEqual(c.find("session.title"), [])
+            await s.until(lambda ev: any(e["event"] == "session.title" and e.get("session") == tid for e in ev))
+        # a new bridge on the same Hermes: the thread comes back from session.list, once, named
+        async with ThreadEnv(store) as env2:
+            s2 = await self.open(env2)
+            again = ok(await s2.req("thread.list", bot="kami"))["threads"]
+            self.assertEqual([(t["thread"], t["title"]) for t in again],
+                             [(tid, "OG 대시보드 502 원인 찾기 — gateway 로그부터 봐줘")])
+            self.assertNotIn(MAIN_STORED, [t["thread"] for t in again])  # the main chat is never a thread
+            ok(await s2.req("thread.create", bot="kami", key="press1"))  # the old key, after the restart
+            self.assertEqual(len(ok(await s2.req("thread.list", bot="kami"))["threads"]), 1)
+            opened = ok(await s2.req("thread.open", bot="kami", thread=tid))
+            self.assertEqual([m["text"] for m in opened["messages"]], ["first", "answer"])
+            ok(await s2.req("chat.send", bot="kami", session=tid, text="and the retry policy?"))
+            self.assertEqual(env2.clients["kami"].find("prompt.submit")[-1]["session_id"], "rt-stored-th-1")
+            self.assertEqual(env2.clients["kami"].find("session.mutate"), [])  # already named
+
+    async def test_a_listed_thread_carries_the_folder_hermes_saved(self):
+        """F6: after a restart a thread is listed before it is attached; its row carries the cwd Hermes saved for the
+        session (state.db `sessions.cwd`, read-only), so the terminal's next tab starts there. None saved: ""."""
+        import sqlite3
+        store = HermesStore()
+        async with ThreadEnv(store) as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+            ok(await s.req("chat.send", bot="kami", session=tid, text="first"))
+            other = ok(await s.req("thread.create", bot="kami"))["thread"]
+            ok(await s.req("chat.send", bot="kami", session=other, text="second"))
+        async with ThreadEnv(store) as env2:  # a new bridge on the same Hermes: nothing attached yet
+            con = sqlite3.connect(env2.home / "profiles" / "kami" / "state.db")
+            con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, cwd TEXT)")
+            con.execute("INSERT INTO sessions VALUES (?, 'tui', '/work/restored')", (tid,))
+            con.execute("INSERT INTO sessions VALUES (?, 'tui', NULL)", (other,))
+            con.commit()
+            con.close()
+            s2 = await self.open(env2)
+            rows = {t["thread"]: t["cwd"] for t in ok(await s2.req("thread.list", bot="kami"))["threads"]}
+            self.assertEqual(rows, {tid: "/work/restored", other: ""})
+
+    async def test_a_plugin_or_automation_made_by_a_thread_shows_in_that_thread(self):
+        """A plugin folder or cron job that appears while exactly one thread's turn ran (and the main chat's did not)
+        is announced with that thread's ``session``, so its card shows in the thread, not in the main chat. With the
+        main chat's turn also running, or two threads, which chat made it is not known: the main chat, as before."""
+        import json
+        async with ThreadEnv(HermesStore()) as env:
+            s = await self.open(env)
+            prof = env.home / "profiles" / "kami"
+            (prof / "cron").mkdir(parents=True, exist_ok=True)
+            (prof / "cron" / "jobs.json").write_text(json.dumps({"jobs": []}))
+            env.bridge.poll_plugins()
+            env.bridge.poll_routines()
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+
+            async def added(name):
+                await s.until(lambda ev: any(e["event"] == "plugin.added" and e["name"] == name for e in ev))
+                return [e for e in s.events if e["event"] == "plugin.added" and e["name"] == name][-1]
+            conn = env.bridge.conns["kami"]
+            th = conn.folders[tid]
+            # the thread's turn runs (the main chat's does not): what appears now is the thread's
+            th.in_turn = True
+            (prof / "plugins" / "catalog-cache").mkdir(parents=True)
+            self.assertEqual(await env.bridge.poll_plugins_once(), 1)
+            (prof / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "j1", "name": "nightly", "schedule": {"display": "every 1d"}}]}))
+            await env.bridge.poll_routines_once()
+            await s.until(lambda ev: any(e["event"] == "routine.added" for e in ev))
+            plug = await added("catalog-cache")
+            job = [e for e in s.events if e["event"] == "routine.added"][-1]
+            self.assertEqual((plug["name"], plug.get("session")), ("catalog-cache", tid))
+            self.assertEqual(job.get("session"), tid)
+            # a turn that just ended still counts (the folder is seen on the next poll)
+            th.in_turn = False
+            th.turn_seen = env.bridge.clock()
+            (prof / "plugins" / "two").mkdir()
+            await env.bridge.poll_plugins_once()
+            self.assertEqual((await added("two")).get("session"), tid)
+            # the main chat's turn runs too: not known which made it -> main chat (no session)
+            conn.in_turn = True
+            (prof / "plugins" / "three").mkdir()
+            await env.bridge.poll_plugins_once()
+            self.assertNotIn("session", (await added("three")))
+            conn.in_turn = False
+            conn.turn_seen = -1e9
+            # two threads ran: main chat
+            other = ok(await s.req("thread.create", bot="kami"))["thread"]
+            conn.folders[other].in_turn = True
+            (prof / "plugins" / "four").mkdir()
+            await env.bridge.poll_plugins_once()
+            self.assertNotIn("session", (await added("four")))
+            # nothing ran for long (both old): main chat
+            for f in conn.folders.values():
+                f.in_turn, f.turn_seen = False, -1e9
+            (prof / "plugins" / "five").mkdir()
+            await env.bridge.poll_plugins_once()
+            self.assertNotIn("session", (await added("five")))
+
+    async def test_an_image_pasted_in_a_thread_is_attached_and_sent_there(self):
+        """A thread's composer takes files as the main chat's does: chat.attach with the thread's session stages the
+        image in that thread's own Hermes session, and its id is good only for that thread's next chat.send."""
+        import base64
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode()
+        async with ThreadEnv(HermesStore()) as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+            c = env.clients["kami"]
+            orig = c.rpc
+
+            async def staging(method, **params):
+                if method == "image.attach_bytes":
+                    c.calls.append((method, params))
+                    return {"attached": True, "path": "/h/cache/images/upload_1.png", "mime": "image/png",
+                            "text": "[User attached image: upload_1.png]"}
+                return await orig(method, **params)
+
+            c.rpc = staging
+            att = ok(await s.req("chat.attach", bot="kami", session=tid, kind="image", name="pasted", data_base64=png))
+            self.assertEqual(c.find("image.attach_bytes")[-1]["session_id"], "rt-stored-th-1")  # the thread's, not main
+            aid = att["attachment_id"]
+            # the main chat cannot spend the thread's image
+            cross = await s.req("chat.send", bot="kami", text="steal", attachment_ids=[aid])
+            self.assertEqual(cross["error"]["code"], "bad_request")
+            ok(await s.req("chat.send", bot="kami", session=tid, text="[User attached image: upload_1.png]",
+                           attachment_ids=[aid]))
+            sub = c.find("prompt.submit")[-1]
+            self.assertEqual(sub["session_id"], "rt-stored-th-1")
+            self.assertEqual(sub["attachments"], [{"path": "/h/cache/images/upload_1.png", "mime": "image/png"}])
+            # a session the bridge did not make is never attached to
+            other = await s.req("chat.attach", bot="kami", session="20261108_235229_aaaf70c4", kind="image",
+                                name="a.png", data_base64=png)
+            self.assertEqual(other["error"]["code"], "not_found")
+            self.assertEqual(len(c.find("image.attach_bytes")), 1)
+
+    async def test_send_to_unknown_refused_and_main_cannot_be_removed(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            r = await s.req("chat.send", bot="kami", session="stored-th-99", text="hi")
+            self.assertEqual(r["error"]["code"], "not_found")
+            for tid in (MAIN_STORED, "rt-main"):
+                r = await s.req("thread.remove", bot="kami", thread=tid)
+                self.assertFalse(r["ok"])
+                self.assertEqual(r["error"]["code"], "bad_request")
+            r = await s.req("thread.remove", bot="kami", thread="someone-elses-session")
+            self.assertEqual(r["error"]["code"], "not_found")
+            r = await s.req("thread.open", bot="kami", thread="someone-elses-session")
+            self.assertEqual(r["error"]["code"], "not_found")
+            c = env.clients["kami"]
+            self.assertEqual(c.find("session.archive"), [])
+            self.assertEqual(c.find("session.mutate"), [])
+            self.assertEqual([x["session_id"] for x in c.find("prompt.submit")], [])
+
+    async def test_steer_in_a_thread_carries_that_threads_generation_and_a_foreign_id_is_refused(self):
+        """Steer queue in a thread: `chat.steer {session}` steers that thread's running turn (its runtime id and its
+        own execution_generation, not the main chat's); an id the bridge did not create or list is refused."""
+        from test_steer_queue import steer_answers
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+            ok(await s.req("chat.send", bot="kami", session=tid, text="first running task"))
+            c = env.clients["kami"]
+            c.push("message.start", {}, sid="rt-" + tid, execution_generation=7)
+            await s.until(lambda ev: any(e["event"] == "turn.start" and e.get("session") == tid for e in ev))
+            steer_answers(env, {"status": "queued"})
+            self.assertEqual(ok(await s.req("chat.steer", bot="kami", session=tid, text="keep the old timeout")),
+                             {"status": "queued"})
+            [call] = c.find("session.steer")
+            self.assertEqual((call["session_id"], call["text"], call["execution_generation"]),
+                             ("rt-" + tid, "keep the old timeout", 7))
+            for sid in ("someone-elses-session", MAIN_STORED, "rt-" + tid):
+                r = await s.req("chat.steer", bot="kami", session=sid, text="x")
+                self.assertEqual(r["error"]["code"], "not_found", sid)
+            self.assertEqual(len(c.find("session.steer")), 1)
+            self.assertEqual([x["session_id"] for x in c.find("prompt.submit")], ["rt-" + tid])
+
+    async def test_a_thread_takes_its_own_model_and_the_main_chat_keeps_its_own(self):
+        """A thread starts on the bot's model (`thread.create`, `thread.open` say it with the level its route sends
+        and that route's levels). `chat.set_model {session: thread}` is Hermes' own `session.mutate` on that thread's
+        session alone: the main chat and another thread stay on theirs, and an id the bridge did not create or list
+        is refused before any call."""
+        with self.hermes_route():
+            async with ThreadEnv() as env:
+                s = await self.open(env)
+                c = env.clients["kami"]
+                made = ok(await s.req("thread.create", bot="kami"))
+                tid, other = made["thread"], ok(await s.req("thread.create", bot="kami"))["thread"]
+                self.assertEqual((made["model"], made["provider"], made["reasoning"], made["reasoning_wire"]),
+                                 ("claude-opus-5-5", "claude-proxy", "high", ""))
+                self.assertEqual(made["reasoning_levels"], list(self.COMPAT))
+
+                r = ok(await s.req("chat.set_model", bot="kami", session=tid, model="gpt-6-sol", provider="openai-codex",
+                                   reasoning="max"))
+                self.assertEqual((r["model"], r["provider"], r["reasoning"]), ("gpt-6-sol", "openai-codex", "max"))
+                self.assertEqual(r["reasoning_levels"], ["none", "low", "medium", "high", "xhigh", "max"])
+                muts = [m for m in c.find("session.mutate") if m["operation"] in ("model", "reasoning")]
+                self.assertEqual([(m["session_id"], m["operation"], m["payload"]) for m in muts],
+                                 [("rt-" + tid, "model", {"model": "gpt-6-sol", "provider": "openai-codex"}),
+                                  ("rt-" + tid, "reasoning", {"effort": "max"})])
+
+                # the thread reads back on its own model; the other thread and the main chat on the bot's
+                opened = ok(await s.req("thread.open", bot="kami", thread=tid))
+                self.assertEqual((opened["model"], opened["provider"], opened["reasoning"]),
+                                 ("gpt-6-sol", "openai-codex", "max"))
+                self.assertEqual(opened["reasoning_levels"], ["none", "low", "medium", "high", "xhigh", "max"])
+                kept = ok(await s.req("thread.open", bot="kami", thread=other))
+                self.assertEqual((kept["model"], kept["provider"], kept["reasoning_levels"]),
+                                 ("claude-opus-5-5", "claude-proxy", list(self.COMPAT)))
+                main = ok(await s.req("chat.open", bot="kami"))
+                self.assertEqual((main["model"], main["provider"]), ("claude-opus-5-5", "claude-proxy"))
+
+                before = len(c.find("session.mutate"))
+                for sid in ("someone-elses-session", MAIN_STORED, "rt-" + tid):
+                    bad = await s.req("chat.set_model", bot="kami", session=sid, model="gpt-6-sol")
+                    self.assertEqual(bad["error"]["code"], "not_found", sid)
+                self.assertEqual(len(c.find("session.mutate")), before)
+
+    async def test_remove_interrupts_then_archives_in_order(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+            ok(await s.req("chat.send", bot="kami", session=tid, text="long job"))
+            c = env.clients["kami"]
+            c.push("message.start", {}, sid="rt-" + tid)
+            await s.until(lambda ev: any(e["event"] == "turn.start" and e.get("session") == tid for e in ev))
+            res = ok(await s.req("thread.remove", bot="kami", thread=tid))
+            self.assertEqual(res, {"thread": tid, "archived": True})
+            order = [m if m != "session.mutate" else p["operation"] for m, p in c.calls
+                     if m in ("session.interrupt", "session.detach") or (m == "session.mutate" and p["operation"] == "archive")]
+            self.assertEqual(order, ["session.interrupt", "archive", "session.detach"])
+            self.assertEqual(c.find("session.interrupt")[-1]["session_id"], "rt-" + tid)
+            archive = c.find("session.mutate")[-1]
+            self.assertEqual((archive["session_id"], archive["operation"], archive["payload"]),
+                             (tid, "archive", {"archived": True}))
+            self.assertEqual(c.find("session.detach")[-1]["end_reason"], "omher_archive")
+            await s.until(lambda ev: any(e["event"] == "thread.removed" and e["thread"] == tid for e in ev))
+            ends = [e for e in s.events if e["event"] == "turn.end" and e.get("session") == tid]
+            self.assertEqual([e["outcome"] for e in ends], ["interrupted"])
+            # gone: no longer listed, sends refused, archived (not deleted) in Hermes
+            self.assertEqual(ok(await s.req("thread.list", bot="kami"))["threads"], [])
+            r = await s.req("chat.send", bot="kami", session=tid, text="still there?")
+            self.assertEqual(r["error"]["code"], "not_found")
+            self.assertTrue(env.store.rows[tid]["archived"])
+            self.assertNotIn("session.delete", [m for m, _ in c.calls])
+
+    async def test_remove_idle_thread_archives_without_interrupt(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+            ok(await s.req("thread.remove", bot="kami", thread=tid))
+            c = env.clients["kami"]
+            self.assertEqual(c.find("session.interrupt"), [])
+            self.assertEqual([m["operation"] for m in c.find("session.mutate")], ["archive"])
+            self.assertTrue(env.store.rows[tid]["archived"])
+
+    async def test_remove_withdraws_a_waiting_approval(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+            ok(await s.req("chat.send", bot="kami", session=tid, text="clean up build/"))
+            c = env.clients["kami"]
+            c.push("message.start", {}, sid="rt-" + tid)
+            c.push("approval.request", {"prompt_id": "ap1", "command": "rm -rf build", "description": "Delete"},
+                   sid="rt-" + tid, execution_generation=2)
+            await s.until(lambda ev: any(e["event"] == "approval.request" and e.get("session") == tid for e in ev))
+            ok(await s.req("thread.remove", bot="kami", thread=tid))
+            await s.until(lambda ev: any(e["event"] == "prompt.expired" and e.get("session") == tid for e in ev))
+            gone = [e for e in s.events if e["event"] == "prompt.expired"][0]
+            self.assertEqual((gone["request_id"], gone["reason"]), ("ap1", "cancelled"))
+            # the expiry comes before the archive's thread.removed, so the Needs-you list drops it first
+            kinds = [e["event"] for e in s.events if e.get("session") == tid or e.get("thread") == tid]
+            self.assertLess(kinds.index("prompt.expired"), kinds.index("thread.removed"))
+            # and nothing answers it on the person's behalf
+            self.assertEqual(c.find("approval.respond"), [])
+
+    async def test_cancel_makes_no_call(self):
+        """The confirm's Cancel sends nothing: the bridge sees no thread op, Hermes sees no interrupt or archive."""
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami"))["thread"]
+            before = list(env.clients["kami"].calls)
+            # (the app's Cancel is a no-op; the bridge side of that is that nothing arrives)
+            await asyncio.sleep(0.05)
+            self.assertEqual(env.clients["kami"].calls, before)
+            self.assertEqual([t["thread"] for t in ok(await s.req("thread.list", bot="kami"))["threads"]], [tid])
+
+    async def test_thread_create_validates(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            for bad in ({"cwd": "relative/path"}, {"cwd": "/no/such/folder/xyz"}, {"title": ""}, {"key": "has space"}):
+                r = await s.req("thread.create", bot="kami", **bad)
+                self.assertEqual(r["error"]["code"], "bad_request", bad)
+            r = await s.req("thread.create", bot="kami", cwd=str(HERE), title="Docs dark mode")
+            res = ok(r)
+            self.assertEqual(res["title"], "Docs dark mode")
+            c = env.clients["kami"]
+            create = c.find("session.create")[-1]
+            # created under a unique placeholder, then named: the canonical gateway answers a create whose title an
+            # open session already has with that session, so creating under the name could reuse another thread
+            self.assertEqual((create["cwd"], create["cwd_explicit"]), (str(HERE), True))
+            self.assertTrue(create["title"].startswith("omher · new thread "))
+            self.assertEqual(c.find("session.mutate")[-1]["payload"], {"title": "omher · Docs dark mode"})
+            self.assertEqual(env.store.rows[res["thread"]]["title"], "omher · Docs dark mode")
+
+    async def test_folder_chats_are_not_threads(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            fid = ok(await s.req("folder.open", bot="kami", cwd=str(HERE)))["session"]
+            r = await s.req("thread.remove", bot="kami", thread=fid)
+            self.assertEqual(r["error"]["code"], "not_found")
+            self.assertEqual(ok(await s.req("thread.list", bot="kami"))["threads"], [])
+
+    async def test_canonical_gateway_creates_names_and_removes_a_thread(self):
+        """#2980: the canonical gateway refuses `idempotency_key` (invalid_params) and has no `session.title` or
+        `session.archive` (unknown_method). One press opens one thread; the same press again is the same thread;
+        naming and removing go through `session.mutate`; nothing the gateway refuses is ever sent."""
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            made = ok(await s.req("thread.create", bot="kami", key="t1"))
+            self.assertEqual(ok(await s.req("thread.create", bot="kami", key="t1"))["thread"], made["thread"])
+            self.assertEqual(len(env.store.rows), 1)
+            ok(await s.req("chat.send", bot="kami", session=made["thread"], text="retry policy for the 502s"))
+            c = env.clients["kami"]
+            self.assertEqual(env.store.rows[made["thread"]]["title"], "omher · retry policy for the 502s")
+            ok(await s.req("thread.remove", bot="kami", thread=made["thread"]))
+            self.assertTrue(env.store.rows[made["thread"]]["archived"])
+            sent = {m for m, _ in c.calls}
+            self.assertFalse(sent & LEGACY_ONLY, sent & LEGACY_ONLY)
+            self.assertFalse(any("idempotency_key" in p for m, p in c.calls if m == "session.create"))
+            # no message went to the main chat
+            self.assertEqual({x["session_id"] for x in c.find("prompt.submit")}, {"rt-" + made["thread"]})
+
+    async def test_a_taken_title_gets_a_tail_and_a_stale_revision_is_retried_once(self):
+        async with ThreadEnv() as env:
+            s = await self.open(env)
+            a = ok(await s.req("thread.create", bot="kami", title="Docs"))["thread"]
+            b = ok(await s.req("thread.create", bot="kami", title="Docs"))["thread"]
+            self.assertNotEqual(a, b)
+            self.assertEqual(env.store.rows[a]["title"], "omher · Docs")
+            self.assertEqual(env.store.rows[b]["title"], f"omher · Docs · {b[-4:]}")
+            env.store.rows[a]["revision"] = 5  # someone else moved it since the bridge named it (revision 1)
+            ok(await s.req("thread.remove", bot="kami", thread=a))
+            self.assertTrue(env.store.rows[a]["archived"])
+            tries = [m["expected_revision"] for m in env.clients["kami"].find("session.mutate")
+                     if m["session_id"] == a and m["operation"] == "archive"]
+            self.assertEqual(tries, [1, 5])  # the revision it last saw, then the one the refusal carried
+            # the revision it saw is kept: archiving the other thread needs no retry
+            ok(await s.req("thread.remove", bot="kami", thread=b))
+            self.assertEqual([m["expected_revision"] for m in env.clients["kami"].find("session.mutate")
+                              if m["session_id"] == b and m["operation"] == "archive"], [1])
+
+    async def test_an_older_gateway_still_gets_its_own_verbs(self):
+        """The older tui gateway has no `session.mutate` and refuses `request_id`: it gets `idempotency_key`,
+        `session.title` and `session.archive`, as before."""
+        async with ThreadEnv(legacy=True) as env:
+            s = await self.open(env)
+            tid = ok(await s.req("thread.create", bot="kami", key="old1"))["thread"]
+            self.assertEqual(ok(await s.req("thread.create", bot="kami", key="old1"))["thread"], tid)
+            c = env.clients["kami"]
+            self.assertEqual(c.find("session.create")[-1]["idempotency_key"], "omher-thread:kami:old1")
+            ok(await s.req("chat.send", bot="kami", session=tid, text="name me"))
+            self.assertEqual(c.find("session.title")[-1]["title"], "omher · name me")
+            ok(await s.req("thread.remove", bot="kami", thread=tid))
+            self.assertEqual(c.find("session.archive")[-1], {"session_id": tid, "archived": True})
+            self.assertTrue(env.store.rows[tid]["archived"])
+
+    def test_thread_name(self):
+        self.assertEqual(ob.thread_name("omher · new thread 1a2b3c"), "")
+        self.assertEqual(ob.thread_name("omher · OG 대시보드 502 원인 찾기"), "OG 대시보드 502 원인 찾기")
+
+
+if __name__ == "__main__":
+    unittest.main()
